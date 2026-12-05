@@ -1,6 +1,7 @@
 import inspect
 import json
 import os
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -11,6 +12,7 @@ import requests
 import yfinance as yf
 from dotenv import load_dotenv
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import BaseModel, Field
 
@@ -112,9 +114,12 @@ def fetch_headlines(limit_per_feed: int = 8) -> list[str]:
     return headlines
 
 
-def analyze_with_gemini(headlines: list[str]) -> list[StockCatalyst]:
+def analyze_with_gemini(headlines: list[str], max_retries: int = 3) -> list[StockCatalyst]:
     if not headlines:
         return []
+
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY is not set.")
 
     client = genai.Client(api_key=GEMINI_API_KEY)
     prompt = (
@@ -127,23 +132,49 @@ def analyze_with_gemini(headlines: list[str]) -> list[StockCatalyst]:
         "Headlines:\n" + "\n".join(f"- {h}" for h in headlines)
     )
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=NewsBatchAnalysis,
-            temperature=0.1,
-            max_output_tokens=500,
-        ),
-    )
+    for attempt in range(1, max_retries + 1):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=NewsBatchAnalysis,
+                    temperature=0.1,
+                    max_output_tokens=500,
+                ),
+            )
 
-    usage = response.usage_metadata
-    if usage:
-        print(f"[Tokens] Input: {usage.prompt_token_count} | Output: {usage.candidates_token_count}")
+            usage = response.usage_metadata
+            if usage:
+                print(f"[Tokens] Input: {usage.prompt_token_count} | Output: {usage.candidates_token_count}")
 
-    parsed = json.loads(response.text)
-    return [StockCatalyst(**item) for item in parsed.get("picks", [])]
+            parsed = json.loads(response.text)
+            return [StockCatalyst(**item) for item in parsed.get("picks", [])]
+
+        except genai_errors.APIError as exc:
+            is_transient = (
+                getattr(exc, "code", None) in (429, 500, 502, 503, 504)
+                or "503" in str(exc)
+                or "UNAVAILABLE" in str(exc)
+            )
+            if is_transient and attempt < max_retries:
+                wait_sec = 15 * attempt
+                print(
+                    f"[Warn] Gemini transient error (attempt {attempt}/{max_retries}): {exc}. "
+                    f"Retrying in {wait_sec}s..."
+                )
+                time.sleep(wait_sec)
+                continue
+            if is_transient:
+                print(
+                    f"[Warn] Gemini still unavailable after {max_retries} attempts: {exc}. "
+                    "Skipping AI picks for this run."
+                )
+                return []
+            raise
+
+    return []
 
 
 def normalize_symbol(symbol: str) -> str:
